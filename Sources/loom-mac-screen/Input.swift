@@ -1,3 +1,4 @@
+import AppKit
 import ApplicationServices
 import Foundation
 
@@ -9,6 +10,7 @@ import Foundation
 ///   {"t":"wheel", "dx":0, "dy":-40}        pixels, the DOM's sign
 ///   {"t":"key", "code":"KeyA", "down":true} the DOM's KeyboardEvent.code
 ///   {"t":"release"}                         let go of every key and button held
+///   {"t":"paste", "text":"…"}               the viewer's clipboard, pasted here
 ///
 /// The keys are positions, not characters: the Mac's own input source turns
 /// them into text, so Pinyin works as it does at its keyboard.
@@ -45,8 +47,35 @@ final class Input {
             self.key(key, down: m["down"] as? Bool ?? true)
         case "release":
             releaseAll()
+        case "paste":
+            if let text = m["text"] as? String { paste(text) }
         default:
             break
+        }
+    }
+
+    /// What we last put on the pasteboard, and its change count after.
+    private var pasted: (text: String, count: Int)?
+
+    /// Pastes the viewer's text with ⌘V. The viewer sends its clipboard on
+    /// every ⌘V, so its text replaces this Mac's unless it is what we put
+    /// there last time and something was copied here since: then the copy
+    /// made on this Mac is the newer one, and stays.
+    private func paste(_ text: String) {
+        let board = NSPasteboard.general
+        let replace = pasted?.text != text || pasted?.count == board.changeCount
+        if replace {
+            board.clearContents()
+            board.setString(text, forType: .string)
+            pasted = (text, board.changeCount)
+        }
+        let app = NSWorkspace.shared.frontmostApplication?.localizedName ?? "?"
+        log("paste: \(text.count) characters, \(replace ? "put on the pasteboard" : "kept what was copied here"), ⌘V into \(app)")
+        // ⌘ alone, whatever the viewer holds: a PC viewer's Ctrl+V lands here too.
+        for down in [true, false] {
+            guard let e = CGEvent(keyboardEventSource: source, virtualKey: 0x09, keyDown: down) else { continue }
+            e.flags = .maskCommand
+            e.post(tap: .cghidEventTap)
         }
     }
 

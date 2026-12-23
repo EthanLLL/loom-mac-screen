@@ -4,7 +4,8 @@ import Foundation
 // (big-endian), then the payload.
 //
 //   screen → viewer
-//     1 config   JSON {codec, width, height}: before every keyframe
+//     1 config   JSON {codec, width, height, paste}: before every keyframe;
+//                paste: the viewer may send {"t":"paste"} input
 //     2 frame    1 byte flags (1 = keyframe), 8 bytes pts in µs, H.264 Annex B
 //     3 error    JSON {message}: why there is no picture
 //   viewer → screen
@@ -26,8 +27,9 @@ enum Wire {
     static let keyframe: UInt8 = 11
     static let settings: UInt8 = 12
 
-    // A viewer sends a few hundred bytes at a time; anything near this is not one.
-    static let maxIncoming = 64 << 10
+    // A viewer sends a few hundred bytes at a time, or a pasted text; anything
+    // near this is not one.
+    static let maxIncoming = 4 << 20
 
     static func message(_ type: UInt8, _ payload: Data) -> Data {
         var out = Data(capacity: 5 + payload.count)

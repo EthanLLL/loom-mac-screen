@@ -127,7 +127,7 @@ final class Server {
         payload.append(frame.annexB)
         var message = Data()
         if frame.key, let codec = frame.codec {
-            message.append(Wire.json(Wire.config, ["codec": codec, "width": frame.width, "height": frame.height]))
+            message.append(Wire.json(Wire.config, ["codec": codec, "width": frame.width, "height": frame.height, "paste": true]))
         }
         message.append(Wire.message(Wire.frame, payload))
 
