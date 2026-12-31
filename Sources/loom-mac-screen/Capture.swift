@@ -80,6 +80,10 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     // listed gets none either, so a new process waits for it to go: never
     // two of ours at once.
     private var virtual: VirtualDisplay?
+    /// This is the phone's desktop: only ever a display of its own (`hold`).
+    private let phone = VirtualDisplay.product == VirtualDisplay.phones
+    /// Only this part of the display, in its points, at its own pixels; and no pointer drawn.
+    private var region: CGRect?
     // Held while capturing: see `awake()`.
     private var assertion: IOPMAssertionID = 0
     private var activity: IOPMAssertionID = 0
@@ -120,7 +124,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
                     self.stream = stream
                     // A size asked for while this start was under way, for a display
                     // made before it (by a viewer that left at once), applies now.
-                    if let a = self.asked { self.setSize(width: a.width, height: a.height) }
+                    if !self.phone, let a = self.asked { self.setSize(width: a.width, height: a.height) }
                 }
                 log("capturing display \(display.displayID) (vendor \(String(CGDisplayVendorNumber(display.displayID), radix: 16))), \(display.width)x\(display.height) points")
             } catch {
@@ -185,11 +189,12 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         for _ in 0..<15 where queue.sync(execute: { !self.told }) {
             try await Task.sleep(nanoseconds: 100_000_000)
         }
+        if phone { return try await phonesDisplay() }
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         let ours = await MainActor.run { self.virtual?.id }
         // A display macOS has only just made can say vendor 0 for a moment.
         let real = content.displays.filter {
-            $0.displayID != ours && !Self.madeByMacOS($0.displayID) && !Self.madeByUs($0.displayID)
+            $0.displayID != ours && !Self.madeByMacOS($0.displayID) && !Self.madeByUs($0.displayID) && !Self.madeForPhone($0.displayID)
                 && (CGDisplayIsBuiltin($0.displayID) != 0 || CGDisplayVendorNumber($0.displayID) != 0)
         }
         if let d = real.first(where: { $0.displayID == CGMainDisplayID() }) ?? real.first {
@@ -231,6 +236,10 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     /// One of ours, the current one or one going away.
     private static func madeByUs(_ id: CGDirectDisplayID) -> Bool {
         CGDisplayVendorNumber(id) == VirtualDisplay.vendor && CGDisplayModelNumber(id) == VirtualDisplay.product
+    }
+
+    private static func madeForPhone(_ id: CGDirectDisplayID) -> Bool {
+        CGDisplayVendorNumber(id) == VirtualDisplay.vendor && CGDisplayModelNumber(id) == VirtualDisplay.phones
     }
 
     private static func madeByMacOS(_ id: CGDirectDisplayID) -> Bool {
@@ -284,6 +293,79 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
+    // MARK: The phone's desktop
+
+    /// The size of the phone's display, in points (shown at 2×).
+    func setPhone(width: Int, height: Int) {
+        queue.async {
+            guard width > 0, height > 0 else { return }
+            self.wanted = (width, height)
+            self.asked = (width * 2, height * 2)
+            // The start under way, if any, reads it itself.
+            if let holding = self.holding, holding != (width, height), self.stream != nil { self.restart() }
+        }
+    }
+
+    /// Held by a process of its own (this program with `--hold-display`,
+    /// main.swift): one made in this process once it has been capturing lists
+    /// no modes, while a fresh process's always does. Another size is another
+    /// process, after the last has gone; it goes when this one does, its
+    /// stdin closing.
+    private var holder: Process?
+    private var holding: (width: Int, height: Int)?
+
+    private func hold(width: Int, height: Int) async throws -> Bool {
+        if let holder, holder.isRunning {
+            if let holding = queue.sync(execute: { self.holding }), holding == (width, height) { return true }
+            holder.terminate()
+            for _ in 0..<50 where Self.anyOfOurs() { try await Task.sleep(nanoseconds: 100_000_000) }
+        }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
+        p.arguments = ["--hold-display", String(width), String(height)]
+        p.standardInput = Pipe()
+        p.standardError = FileHandle.standardError
+        do { try p.run() } catch {
+            log("cannot start the display's holder: \(error)")
+            return false
+        }
+        queue.sync {
+            self.holder = p
+            self.holding = (width, height)
+        }
+        return true
+    }
+
+    private func phonesDisplay() async throws -> SCDisplay? {
+        guard let want = queue.sync(execute: { self.wanted }), try await hold(width: want.width, height: want.height) else { return nil }
+        var found: SCDisplay?
+        for _ in 0..<60 {
+            try await Task.sleep(nanoseconds: 100_000_000)
+            let now = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            found = now.displays.first { Self.madeByUs($0.displayID) }
+            // Listed, and in its 2× mode: before that it says twice the points.
+            if found?.width == want.width { break }
+        }
+        return found
+    }
+
+    /// Another part of the display. A still screen may send nothing after the
+    /// change, so with no frame of the new size soon the stream is begun again.
+    func show(_ r: CGRect) {
+        queue.async {
+            guard r != self.region else { return }
+            self.region = r
+            self.last = nil
+            self.refit()
+            self.queue.asyncAfter(deadline: .now() + 0.35) {
+                if self.last == nil, self.region == r, self.stream != nil { self.restart() }
+            }
+        }
+    }
+
+    /// The display being shown, once it is.
+    var showing: CGDirectDisplayID? { queue.sync { stream == nil ? nil : displayID } }
+
     /// The stream again, on the display as it now is.
     private func restart() {
         queue.async {
@@ -334,11 +416,16 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         let step = self.step
         var size = step.sharp ? (display.width * 2, display.height * 2) : (display.width, display.height)
         if step.sharp, let asked, Self.madeByUs(display.displayID) { size = asked }
+        if let region {
+            let k = step.sharp ? 2.0 : 1.25
+            size = (Int(region.width * k), Int(region.height * k))
+            c.sourceRect = region
+        }
         c.width = size.0 / 2 * 2
         c.height = size.1 / 2 * 2
         c.minimumFrameInterval = CMTime(value: 1, timescale: step.fps)
         c.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
-        c.showsCursor = true
+        c.showsCursor = region == nil
         c.queueDepth = 4
         return c
     }
@@ -354,6 +441,8 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
               let info = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
               let raw = info.first?[.status] as? Int, SCFrameStatus(rawValue: raw) == .complete,
               let pixels = sample.imageBuffer else { return }
+        // Of the part shown before.
+        if let region, abs(Double(CVPixelBufferGetWidth(pixels)) / Double(CVPixelBufferGetHeight(pixels)) - region.width / region.height) > 0.02 { return }
         last = pixels
         count(pixels)
         encoder.encode(pixels, pts: sample.presentationTimeStamp)

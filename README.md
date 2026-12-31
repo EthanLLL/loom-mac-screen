@@ -28,6 +28,12 @@ the page decodes it with WebCodecs.
 - Started by launchd when something connects (socket activation), gone 5 s
   after the last viewer, which is what takes the virtual display away.
 
+- A desktop for a phone (`--phone`, `Sources/loom-mac-screen/Desk.swift`): one
+  app's window at a time on a virtual display of its own, 600 points wide, for
+  a page that draws the home screen around it. The Mac's own desktop stays as
+  it is, and each window goes back to its place when the phone leaves. It is a
+  second process (port 5961), which a viewer asks the first one for.
+
 The protocol is in `Sources/loom-mac-screen/Wire.swift`.
 
 ## Install
@@ -41,7 +47,8 @@ On the Mac, with Xcode and an Apple Development identity in the keychain:
 It builds (`./build.sh`), wraps the binary as `LoomMacScreen.app` signed with
 that identity, puts it in `~/Applications`, and loads the LaunchAgent
 `cloud.loom.mac-screen`. The stable signature is what lets macOS keep its
-grants across rebuilds. Grant it once in System Settings → Privacy & Security:
+grants across rebuilds. A second LaunchAgent, `cloud.loom.mac-phone`, is the
+phone's desktop. Grant it once in System Settings → Privacy & Security:
 Screen & System Audio Recording, and Accessibility.
 
 Another Mac (Apple silicon, macOS 14 or later) needs no Xcode: copy it
@@ -55,4 +62,4 @@ The app is signed for development, not notarized, so copy it in a way that
 leaves no quarantine mark (loom-node, scp); a downloaded copy is stopped by
 Gatekeeper.
 
-Logs: `~/Library/Logs/loom-mac-screen.log`.
+Logs: `~/Library/Logs/loom-mac-screen.log` and `loom-mac-phone.log`.

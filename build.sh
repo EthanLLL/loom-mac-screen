@@ -28,6 +28,9 @@ cat > "$out/Contents/Info.plist" <<PLIST
   <key>CFBundleVersion</key><string>1</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>LSUIElement</key><true/>
+  <!-- Apps' names in the user's language, for the phone's desktop. -->
+  <key>CFBundleAllowMixedLocalizations</key><true/>
+  <key>CFBundleLocalizations</key><array><string>en</string><string>zh_CN</string><string>zh_TW</string><string>ja</string></array>
 </dict></plist>
 PLIST
 codesign --force --options runtime --sign "$identity" "$out"
