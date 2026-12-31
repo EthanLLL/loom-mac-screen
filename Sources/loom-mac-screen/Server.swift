@@ -45,7 +45,14 @@ final class Server {
     var onInput: (Data) -> Void = { _ in }
     var onSettings: (Data) -> Void = { _ in }
 
-    var count: Int { lock.withLock { viewers.count } }
+    var onJoin: () -> Void = {}
+    var onAsk: (Data) -> Void = { _ in }
+    /// Where viewers of the phone's desktop are passed on to (loopback); nil in that process itself.
+    var phonePort: UInt16?
+    private var passed = 0
+
+    /// Viewers, those passed on included: they are carried by this process.
+    var count: Int { lock.withLock { viewers.count + passed } }
 
     /// Accepts on `listener` for good, each viewer on its own thread.
     func serve(_ listener: Int32) {
@@ -75,6 +82,7 @@ final class Server {
         log("viewer \(v.fd) connected")
         if first { onFirst() }
         onKeyframe()
+        onJoin()
         Thread.detachNewThread { self.read(v) }
     }
 
@@ -104,10 +112,76 @@ final class Server {
             case Wire.input: onInput(data)
             case Wire.keyframe: onKeyframe()
             case Wire.settings: onSettings(data)
+            case Wire.ask: onAsk(data)
+            case Wire.phone where phonePort != nil: return pass(v, to: phonePort!)
             default: break
             }
         }
         drop(v)
+    }
+
+    /// The connection handed to the phone's desktop, bytes both ways from here
+    /// on. Not a viewer of this screen any more, which stops if it was the last.
+    private func pass(_ v: Viewer, to port: UInt16) {
+        let last = lock.withLock {
+            passed += 1
+            viewers.removeValue(forKey: v.fd)
+            return viewers.isEmpty
+        }
+        if last { onLast() }
+        // What was already queued for it goes first, whole.
+        v.queue.sync {}
+        let up = connect(port)
+        log("viewer \(v.fd) passed on to the phone's desktop\(up < 0 ? ", which is not there" : "")")
+        if up >= 0 {
+            let done = DispatchSemaphore(value: 0)
+            for (a, b) in [(v.fd, up), (up, v.fd)] {
+                Thread.detachNewThread {
+                    var buf = [UInt8](repeating: 0, count: 65536)
+                    loop: while true {
+                        let n = recv(a, &buf, buf.count, 0)
+                        if n < 0, errno == EINTR { continue }
+                        guard n > 0 else { break }
+                        var at = 0
+                        while at < n {
+                            let w = buf.withUnsafeBytes { Darwin.send(b, $0.baseAddress! + at, n - at, 0) }
+                            if w > 0 { at += w } else if w < 0 && errno == EINTR { continue } else { break loop }
+                        }
+                    }
+                    shutdown(a, SHUT_RDWR)
+                    shutdown(b, SHUT_RDWR)
+                    done.signal()
+                }
+            }
+            done.wait()
+            done.wait()
+            close(up)
+        }
+        shutdown(v.fd, SHUT_RDWR)
+        close(v.fd)
+        log("viewer \(v.fd) of the phone's desktop gone")
+        let none = lock.withLock {
+            passed -= 1
+            return viewers.isEmpty
+        }
+        if none { onLast() }
+    }
+
+    private func connect(_ port: UInt16) -> Int32 {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        var addr = sockaddr_in()
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        let ok = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+        }
+        guard ok == 0 else { close(fd); return -1 }
+        var one: Int32 = 1, size = socketBuffer
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &size, socklen_t(MemoryLayout<Int32>.size))
+        return fd
     }
 
     private func readFull(_ fd: Int32, _ buf: inout [UInt8], _ n: Int) -> Bool {
@@ -165,6 +239,11 @@ final class Server {
             defer { sent = (0, 0) }
             return "\(sent.written) sent, \(sent.held) held to \(viewers.count) viewers"
         }
+    }
+
+    func send(desk: [String: Any]) {
+        let data = Wire.json(Wire.desk, desk)
+        for v in lock.withLock({ Array(viewers.values) }) { write(v, data) }
     }
 
     func send(error message: String) {

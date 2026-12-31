@@ -14,7 +14,10 @@ final class VirtualDisplay {
     var id: CGDirectDisplayID { display.displayID }
     private(set) var size: (width: Int, height: Int)
 
-    static let vendor: UInt32 = 0x4C4D, product: UInt32 = 0x5343
+    static let vendor: UInt32 = 0x4C4D
+    /// The phone's desktop has a display of its own kind, so neither process takes the other's for its own.
+    static let screens: UInt32 = 0x5343, phones: UInt32 = 0x5348
+    static var product = screens
     static let defaultSize = (width: 1470, height: 956)
 
     // Room to grow into: the descriptor's maximum can't change later.
@@ -39,7 +42,7 @@ final class VirtualDisplay {
         // Its own, not main: `choose` waits on main for the modes this
         // queue's work brings.
         d.setDispatchQueue(Self.queue)
-        d.name = "Loom"
+        d.name = Self.product == Self.phones ? "Loom Phone" : "Loom"
         d.maxPixelsWide = UInt32(Self.maxPixels)
         d.maxPixelsHigh = UInt32(Self.maxPixels)
         // About a 13-inch panel, so the system picks a sensible scale.
@@ -102,6 +105,17 @@ final class VirtualDisplay {
             .map { "\($0.width)x\($0.height)@\($0.pixelWidth)" }
         log("virtual display \(display.displayID): no \(width)x\(height) at 2x listed, only \(listed)")
         return false
+    }
+
+    /// Off the main display's lower right corner: touching it only there, so
+    /// the pointer of someone at the Mac does not wander onto it.
+    func aside() {
+        let main = CGDisplayBounds(CGMainDisplayID())
+        var config: CGDisplayConfigRef?
+        guard CGBeginDisplayConfiguration(&config) == .success else { return }
+        CGConfigureDisplayOrigin(config, display.displayID, Int32(main.maxX), Int32(main.maxY) - 1)
+        CGCompleteDisplayConfiguration(config, .forSession)
+        log("virtual display \(display.displayID) at \(CGDisplayBounds(display.displayID))")
     }
 
     /// The `others` showing what this one shows, this one the desktop. Undone

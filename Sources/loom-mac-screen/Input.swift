@@ -9,6 +9,7 @@ import Foundation
 ///   {"t":"down"|"up", "x", "y", "b":0}     b: 0 left, 1 middle, 2 right (as the DOM's)
 ///   {"t":"wheel", "dx":0, "dy":-40}        pixels, the DOM's sign
 ///   {"t":"key", "code":"KeyA", "down":true} the DOM's KeyboardEvent.code
+///   {"t":"text", "s":"…"}                   characters, whatever the input source
 ///   {"t":"release"}                         let go of every key and button held
 ///   {"t":"paste", "text":"…"}               the viewer's clipboard, pasted here
 ///
@@ -21,6 +22,8 @@ final class Input {
     private var buttons: Set<Int> = []
     private var lastDown = (time: 0.0, point: CGPoint.zero, button: -1, clicks: 0)
     private let display: () -> CGDirectDisplayID
+    /// Keys and text to this app only, wherever the focus is; nil, as from the Mac's own keyboard.
+    var target: pid_t?
 
     init(display: @escaping () -> CGDirectDisplayID) {
         self.display = display
@@ -45,6 +48,8 @@ final class Input {
         case "key":
             guard let code = m["code"] as? String, let key = Input.keys[code] else { return }
             self.key(key, down: m["down"] as? Bool ?? true)
+        case "text":
+            if let s = m["s"] as? String { type(s) }
         case "release":
             releaseAll()
         case "paste":
@@ -83,6 +88,26 @@ final class Input {
         for k in held { key(k, down: false) }
         let at = CGEvent(source: nil)?.location ?? .zero
         for b in buttons { button(b, down: false, at: at) }
+    }
+
+    /// Text posted as characters rather than keys, a few at a time (an
+    /// event carries twenty UTF-16 units at most), with no modifiers.
+    private func type(_ s: String) {
+        let units = Array(s.utf16)
+        var at = 0
+        while at < units.count {
+            var n = min(20, units.count - at)
+            // Not between the halves of a surrogate pair.
+            if at + n < units.count, UTF16.isLeadSurrogate(units[at + n - 1]) { n -= 1 }
+            let chunk = Array(units[at..<at + n])
+            for down in [true, false] {
+                guard let e = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: down) else { continue }
+                e.flags = []
+                e.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: chunk)
+                send(e)
+            }
+            at += n
+        }
     }
 
     private func point(_ m: [String: Any]) -> CGPoint? {
@@ -138,7 +163,11 @@ final class Input {
             e.type = .flagsChanged
         }
         e.flags = flags
-        e.post(tap: .cghidEventTap)
+        send(e)
+    }
+
+    private func send(_ e: CGEvent) {
+        if let target { e.postToPid(target) } else { e.post(tap: .cghidEventTap) }
     }
 
     private static let modifiers: [CGKeyCode: CGEventFlags] = [
