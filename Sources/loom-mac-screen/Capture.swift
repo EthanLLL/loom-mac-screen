@@ -1,5 +1,6 @@
 import CoreMedia
 import Foundation
+import IOKit
 import IOKit.pwr_mgt
 import ScreenCaptureKit
 
@@ -80,6 +81,8 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     // listed gets none either, so a new process waits for it to go: never
     // two of ours at once.
     private var virtual: VirtualDisplay?
+    /// When the display being captured last went away; see `didStopWithError`.
+    private var lastLost = Date.distantPast
     // Held while capturing: see `awake()`.
     private var assertion: IOPMAssertionID = 0
     private var activity: IOPMAssertionID = 0
@@ -187,10 +190,14 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         let ours = await MainActor.run { self.virtual?.id }
+        // With the lid shut, the user activity `awake()` declares can light
+        // the built-in display and list it for about ten seconds, until macOS
+        // sees the lid and puts it out again, taking the stream with it.
+        let shut = Self.lidShut()
         // A display macOS has only just made can say vendor 0 for a moment.
         let real = content.displays.filter {
             $0.displayID != ours && !Self.madeByMacOS($0.displayID) && !Self.madeByUs($0.displayID)
-                && (CGDisplayIsBuiltin($0.displayID) != 0 || CGDisplayVendorNumber($0.displayID) != 0)
+                && (CGDisplayIsBuiltin($0.displayID) != 0 ? !shut : CGDisplayVendorNumber($0.displayID) != 0)
         }
         if let d = real.first(where: { $0.displayID == CGMainDisplayID() }) ?? real.first {
             return d
@@ -212,20 +219,37 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
             try await Task.sleep(nanoseconds: 100_000_000)
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
             if let d = content.displays.first(where: { $0.displayID == made.id }) {
-                await MainActor.run { made.mirror(content.displays.map(\.displayID).filter(Self.madeByMacOS)) }
+                // And, with the lid shut, the built-in one: lit as above it is
+                // still the main display, with the menu bar, the Dock and the
+                // login window, and ours would only be beside it.
+                let built = shut ? Self.online().filter { CGDisplayIsBuiltin($0) != 0 } : []
+                await MainActor.run { made.mirror(content.displays.map(\.displayID).filter(Self.madeByMacOS) + built) }
                 return d
             }
         }
         return nil
     }
 
+    /// Whether the lid is shut, as the power manager sees it.
+    private static func lidShut() -> Bool {
+        let root = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
+        guard root != 0 else { return false }
+        defer { IOObjectRelease(root) }
+        let state = IORegistryEntryCreateCFProperty(root, "AppleClamshellState" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue()
+        return (state as? Bool) ?? false
+    }
+
     /// Whether macOS still lists a display of ours.
     private static func anyOfOurs() -> Bool {
+        online().contains(where: madeByUs)
+    }
+
+    private static func online() -> [CGDirectDisplayID] {
         var n: UInt32 = 0
         CGGetOnlineDisplayList(0, nil, &n)
         var ids = [CGDirectDisplayID](repeating: 0, count: Int(n))
         CGGetOnlineDisplayList(n, &ids, &n)
-        return ids.prefix(Int(n)).contains(where: madeByUs)
+        return Array(ids.prefix(Int(n)))
     }
 
     /// One of ours, the current one or one going away.
@@ -383,7 +407,20 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
         log("capture stopped: \(error)")
-        queue.async { if self.stream === stream { self.stream = nil } }
-        onError("the capture stopped: \(error.localizedDescription)")
+        queue.async {
+            guard self.stream === stream else { return }
+            self.stream = nil
+            // The display went (the lid shut, a monitor unplugged): the
+            // stream again on whatever there is to show now, once in a while.
+            let now = Date()
+            if (error as NSError).code == SCStreamError.Code.noCaptureSource.rawValue,
+               now.timeIntervalSince(self.lastLost) >= 10 {
+                self.lastLost = now
+                log("the display went; choosing one again")
+                self.start()
+                return
+            }
+            self.onError("the capture stopped: \(error.localizedDescription)")
+        }
     }
 }
